@@ -1636,9 +1636,13 @@ func (s *SouinBaseHandler) serveStale(
 	}
 
 	// RFC 5861 section 4: the stale response may stand in for an origin that
-	// cannot be reached, but only because `stale-if-error` asked for it.
-	canServeOnError := withinStaleWindow &&
-		(responseCc.StaleIfError > -1 || requestCc.StaleIfError > 0)
+	// cannot be reached, but only because `stale-if-error` asked for it, and
+	// only for as many seconds as it says.
+	withinStaleIfError := (responseCc.StaleIfError > -1 &&
+		staleness <= time.Duration(responseCc.StaleIfError)*time.Second) ||
+		(requestCc.StaleIfError > 0 &&
+			staleness <= time.Duration(requestCc.StaleIfError)*time.Second)
+	canServeOnError := withinStaleWindow && withinStaleIfError
 
 	hasValidator := storedHeaders.Get("Etag") != "" || storedHeaders.Get("Last-Modified") != ""
 	if !mustRevalidate && !hasValidator && !canServeOnError {
