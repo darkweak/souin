@@ -419,3 +419,42 @@ func TestBackfillDoesNotShareTheServedBody(t *testing.T) {
 		}
 	}
 }
+
+// RFC 5861 section 4: `stale-if-error=N` lets a stale response stand in for a
+// failing origin for N seconds past its freshness lifetime, then the error is
+// passed on, however long the cache-wide `stale` keeps the entry.
+func TestStaleIfErrorIsBoundedByItsValue(t *testing.T) {
+	handler := newTestHandlerWithConfig(t, func(c *BaseConfiguration) {
+		c.DefaultCache.Stale = configurationtypes.Duration{Duration: time.Hour}
+	})
+
+	var failing atomic.Bool
+	next := func(w http.ResponseWriter, r *http.Request) error {
+		if failing.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("origin error"))
+			return nil
+		}
+		w.Header().Set("Cache-Control", "s-maxage=1, stale-if-error=1")
+		_, _ = w.Write([]byte("Hello World"))
+		return nil
+	}
+	get := func() *httptest.ResponseRecorder {
+		return serve(t, handler, httptest.NewRequest(http.MethodGet, "http://example.com/sie-bounded", nil), next)
+	}
+
+	get()
+	failing.Store(true)
+
+	// 0.5s stale: within stale-if-error=1.
+	time.Sleep(1500 * time.Millisecond)
+	if rec := get(); rec.Code != http.StatusOK || rec.Body.String() != "Hello World" {
+		t.Errorf("within stale-if-error: expected the stale 200, got %d %q (%s)", rec.Code, rec.Body.String(), rec.Header().Get("Cache-Status"))
+	}
+
+	// 1.6s stale: past stale-if-error=1, still within the cache-wide stale.
+	time.Sleep(1100 * time.Millisecond)
+	if rec := get(); rec.Code != http.StatusInternalServerError {
+		t.Errorf("past stale-if-error: expected the origin's 500, got %d %q (%s)", rec.Code, rec.Body.String(), rec.Header().Get("Cache-Status"))
+	}
+}
