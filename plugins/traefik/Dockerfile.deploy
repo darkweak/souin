@@ -5,9 +5,9 @@ RUN apk update && \
     git clone https://github.com/darkweak/souin.git /plugins-local/src/github.com/darkweak/souin \
       --depth 1 --single-branch --branch master
 
-FROM traefik:v3.0
+FROM traefik:v3.8
 COPY --from=0 /plugins-local /plugins-local
 COPY --from=0 /plugins-local/src/github.com/darkweak/souin/plugins/traefik/traefik.yml /traefik.yml
 COPY --from=0 /plugins-local/src/github.com/darkweak/souin/plugins/traefik/souin-configuration.yaml /souin-configuration.yaml
 
-CMD ["--providers.docker=true", "--providers.docker.network=traefik-proxy", "--entrypoints.web.address=:80", "--entrypoints.websecure.address=:443", "--api.dashboard=true", "--api.insecure=true", "--experimental.localPlugins.souin.moduleName=github.com/darkweak/souin"]
+CMD ["--providers.docker=true", "--providers.docker.network=traefik-proxy", "--entrypoints.web.address=:80", "--entrypoints.websecure.address=:443", "--api.dashboard=true", "--api.insecure=true", "--experimental.localPlugins.souin.moduleName=github.com/darkweak/souin", "--experimental.localPlugins.souin.settings.useUnsafe=true"]
