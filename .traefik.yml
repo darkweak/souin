@@ -2,6 +2,11 @@ displayName: Souin
 type: middleware
 import: github.com/darkweak/souin/plugins/traefik
 summary: 'Souin is a powerfull cache system as fast as Varnish but easier to configure'
+# Souin runs from its real sources on Yaegi v2, available since Traefik v3.8.
+runtimeVersion: v2
+# The storages (badger, otter, redis...) rely on unsafe: Traefik must also allow it with
+# experimental.(local)plugins.souin.settings.useUnsafe.
+useUnsafe: true
 
 # Refer to https://github.com/darkweak/Souin/blob/master/configuration/configuration.sample.yml for full configuration
 testData:
