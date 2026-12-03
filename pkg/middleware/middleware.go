@@ -732,9 +732,9 @@ func (s *SouinBaseHandler) Store(
 					wg.Wait()
 					if len(fails) < s.storersLen {
 						if !s.Configuration.IsSurrogateDisabled() {
-							go func(rs http.Response, key string) {
-								_ = s.SurrogateKeyStorer.Store(&rs, key, uri)
-							}(res, variedKey)
+							// Store only queues the keys: the tags are written
+							// in batches by a single background drainer.
+							_ = s.SurrogateKeyStorer.Store(&res, variedKey, uri)
 						}
 
 						status += "; stored"

@@ -3,6 +3,7 @@ package providers
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -33,6 +34,7 @@ func mockCommonProvider() *baseStorage {
 			dynamic:    true,
 			mu:         sync.Mutex{},
 			logger:     zap.NewNop().Sugar(),
+			duration:   storageToInfiniteTTLMap[memoryStorer.Name()],
 		},
 	}
 
@@ -167,46 +169,110 @@ func TestBaseStorage_Store_Load(t *testing.T) {
 	}
 
 	wg.Wait()
-	_ = bs.Storage.Get(surrogatePrefix)
 
-	// if len(strings.Split(string(v), ",")) != length+1 {
-	// 	// t.Errorf("The surrogate storage should contain %d stored elements, %d given.", length+1, len(strings.Split(string(v), ",")))
-	// }
+	if stored := len(strings.Split(bs.List()[""], souinStorageSeparator)); stored != length {
+		t.Errorf("The surrogate storage should contain %d stored elements, %d given.", length, stored)
+	}
 }
 
-func TestContainsCacheKey(t *testing.T) {
-	testCases := []struct {
-		name         string
-		currentValue string
-		cacheKey     string
-		expected     bool
-	}{
-		{"empty current value", "", "key1", false},
-		{"exact match single key", "key1", "key1", true},
-		{"key at beginning", "key1,key2,key3", "key1", true},
-		{"key at end", "key1,key2,key3", "key3", true},
-		{"key in middle", "key1,key2,key3", "key2", true},
-		{"key not present", "key1,key2,key3", "key4", false},
-		{"partial match should not match", "key1,key2,key3", "key", false},
-		{"partial match at start should not match", "key12,key2,key3", "key1", false},
-		{"partial match at end should not match", "key1,key2,key34", "key3", false},
-		{"url encoded key present", "%2Fapi%2Fusers,other", "%2Fapi%2Fusers", true},
-		{"url encoded key not present", "%2Fapi%2Fusers,other", "%2Fapi%2Fposts", false},
-		{"key with special chars", "a%2Fb,c%2Fd", "a%2Fb", true},
-		{"empty key in empty value", "", "", false},
-		{"empty key in non-empty value", "key1,key2", "", false},
-		{"similar keys should not match", "product-123,product-1234", "product-12", false},
-		{"leading comma in stored value", ",key1,key2", "key1", true},
+func TestBaseStorage_StoreTag_StringValue(t *testing.T) {
+	bs := mockCommonProvider()
+	_ = bs.Storage.Set(surrogatePrefix+"tag", []byte("first,second"), time.Hour)
+
+	for _, key := range []string{"second", "third", "first", "fourth", "third"} {
+		bs.storeTag("tag", key)
+	}
+	bs.storeTag("other", "fifth")
+
+	list := bs.List()
+	if list["tag"] != "first,second,third,fourth" {
+		t.Errorf("The tag must keep its keys once and in order, %q given.", list["tag"])
+	}
+	if list["other"] != "fifth" {
+		t.Errorf("The other tag must contain fifth, %q given.", list["other"])
+	}
+}
+
+func TestBaseStorage_Purge_SeesQueuedKeys(t *testing.T) {
+	bs := mockCommonProvider()
+	bs.duration = time.Hour
+	res := http.Response{Header: http.Header{}}
+	res.Header.Set(surrogateKey, "group")
+
+	_ = bs.Store(&res, "stored", "/uri")
+
+	cacheKeys, _ := bs.Purge(http.Header{surrogateKey: []string{"group"}})
+	if len(cacheKeys) != 1 || cacheKeys[0] != "stored" {
+		t.Errorf("The purge must see the key stored just before, %v given.", cacheKeys)
+	}
+}
+
+func TestBaseStorage_Destruct_DropsQueuedKeys(t *testing.T) {
+	bs := mockCommonProvider()
+	bs.writeMu.Lock()
+	bs.storeTag("tag", "queued")
+	bs.writeMu.Unlock()
+
+	if e := bs.Destruct(); e != nil {
+		t.Fatalf("Destruct must not fail, %v given.", e)
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			result := containsCacheKey(tc.currentValue, tc.cacheKey)
-			if result != tc.expected {
-				t.Errorf("containsCacheKey(%q, %q) = %v, expected %v",
-					tc.currentValue, tc.cacheKey, result, tc.expected)
+	if list := bs.List(); len(list) != 0 {
+		t.Errorf("The surrogate storage must be empty after Destruct, %v given.", list)
+	}
+}
+
+// Every request with a new query string creates a cache entry and a tag
+// member. The cache evicts its entries, so the tag must drop the members
+// pointing to them instead of growing until the process runs out of memory.
+func TestBaseStorage_StoreTag_PrunesEvictedKeys(t *testing.T) {
+	bs := mockCommonProvider()
+	bs.duration = time.Hour
+	bs.pruneDead = true
+
+	live := map[string]bool{}
+	for i := 0; i < 4*pruneThreshold; i++ {
+		key := fmt.Sprintf("GET-http-example.com-/page?cb=%d", i)
+		// Only the last entries stay in the cache, like a size bounded cache
+		// that evicts the older ones.
+		if i >= 3*pruneThreshold+pruneThreshold/2 {
+			_ = bs.Storage.Set(key, []byte("cached"), time.Hour)
+			live[key] = true
+		}
+
+		res := http.Response{Header: http.Header{}}
+		res.Header.Set(surrogateKey, "shared")
+		_ = bs.Store(&res, key, "/page")
+		bs.flushPending()
+	}
+
+	for _, tag := range []string{"shared", "/page"} {
+		members := uniqueTag(strings.Split(bs.List()[tag], souinStorageSeparator))
+		if len(members) >= 2*pruneThreshold {
+			t.Errorf("The tag %s must drop its evicted keys, %d members given.", tag, len(members))
+		}
+
+		for key := range live {
+			if !slices.Contains(members, key) {
+				t.Errorf("The tag %s must keep the cached key %s.", tag, key)
 			}
-		})
+		}
+	}
+}
+
+// Tags kept in a dedicated storer cannot tell whether a cache entry exists,
+// so none of their members is dropped.
+func TestBaseStorage_StoreTag_KeepsKeysWithoutPruning(t *testing.T) {
+	bs := mockCommonProvider()
+	bs.duration = time.Hour
+
+	total := 2*pruneThreshold + 1
+	for i := 0; i < total; i++ {
+		bs.storeTag("tag", fmt.Sprintf("key-%d", i))
+	}
+
+	if members := strings.Split(bs.List()["tag"], souinStorageSeparator); len(members) != total {
+		t.Errorf("The tag must keep every key, %d members given.", len(members))
 	}
 }
 
@@ -220,6 +286,7 @@ func TestBaseStorage_Store_WithoutSurrogateKey(t *testing.T) {
 	if err := bs.Store(&http.Response{Header: http.Header{}}, "untagged", "/page"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	bs.flushPending()
 	if value := bs.Storage.Get(surrogatePrefix); len(value) != 0 {
 		t.Errorf("the empty tag must stay empty, got %q", value)
 	}
@@ -230,6 +297,7 @@ func TestBaseStorage_Store_WithoutSurrogateKey(t *testing.T) {
 	tagged := &http.Response{Header: http.Header{}}
 	tagged.Header.Set(surrogateKey, "a, b")
 	_ = bs.Store(tagged, "tagged", "/tagged")
+	bs.flushPending()
 	for _, tag := range []string{"a", "b", "/tagged"} {
 		if value := string(bs.Storage.Get(surrogatePrefix + tag)); !strings.Contains(value, "tagged") {
 			t.Errorf("tag %q must reference the stored key, got %q", tag, value)
