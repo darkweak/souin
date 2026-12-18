@@ -273,6 +273,11 @@ func (s *baseStorage) List() map[string]string {
 	return s.Storage.MapKeys(surrogatePrefix)
 }
 
+// Clear deletes every surrogate key entry and leaves the storer open.
+func (s *baseStorage) Clear() {
+	s.Storage.DeleteMany(surrogatePrefix + ".*")
+}
+
 // Destruct method will shutdown properly the provider
 func (s *baseStorage) Destruct() error {
 	s.Storage.DeleteMany(surrogatePrefix + ".*")
