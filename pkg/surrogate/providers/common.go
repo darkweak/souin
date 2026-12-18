@@ -268,13 +268,17 @@ func (s *baseStorage) getSurrogateKey(header http.Header) string {
 	return v
 }
 
-func (s *baseStorage) purgeTag(tag string) []string {
-	var toInvalidate []string
+// readTag returns the cache keys indexed under the tag.
+func (s *baseStorage) readTag(tag string) []string {
 	if setStorer, ok := s.Storage.(core.SetStorer); ok {
-		toInvalidate = setStorer.GetSet(surrogatePrefix + tag)
-	} else {
-		toInvalidate = strings.Split(string(s.Storage.Get(surrogatePrefix+tag)), souinStorageSeparator)
+		return setStorer.GetSet(surrogatePrefix + tag)
 	}
+
+	return strings.Split(string(s.Storage.Get(surrogatePrefix+tag)), souinStorageSeparator)
+}
+
+func (s *baseStorage) purgeTag(tag string) []string {
+	toInvalidate := s.readTag(tag)
 
 	s.logger.Debugf("Purge the tag %s", tag)
 
@@ -283,6 +287,24 @@ func (s *baseStorage) purgeTag(tag string) []string {
 	}
 
 	return toInvalidate
+}
+
+// takeTag returns the cache keys indexed under the tag and removes the tag
+// before the caller deletes them. A response stored from then on is indexed
+// under a new tag value. Removing the tag after the deletions would drop that
+// response from the index, and no later purge could reach it.
+func (s *baseStorage) takeTag(tag string) []string {
+	s.logger.Debugf("Purge the tag %s", tag)
+
+	// storeTag holds the same lock, so nothing is indexed between the read and
+	// the deletion by this instance.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cacheKeys := s.readTag(tag)
+	s.Storage.Delete(surrogatePrefix + tag)
+
+	return cacheKeys
 }
 
 // Store will take the lead to store the cache key for each provided Surrogate-key
@@ -317,7 +339,7 @@ func (s *baseStorage) Purge(header http.Header) (cacheKeys []string, surrogateKe
 	surrogates := s.ParseHeaders(s.parent.getSurrogateKey(header))
 	toInvalidate := []string{}
 	for _, su := range surrogates {
-		toInvalidate = append(toInvalidate, s.purgeTag(su)...)
+		toInvalidate = append(toInvalidate, s.takeTag(su)...)
 	}
 
 	s.logger.Debugf("Purge the following tags: %+v", toInvalidate)
