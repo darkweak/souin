@@ -8,6 +8,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strconv"
 	"strings"
@@ -1706,8 +1707,17 @@ func assertMultipartRanges(t *testing.T, resp *http.Response, want []rangePart) 
 }
 
 func TestCoalescing(t *testing.T) {
+	// The upstream answers slowly, so the three requests below are all waiting on
+	// the same flight even when a loaded runner starts them apart. With an instant
+	// answer, a late request finds the response already stored and gets a hit.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
+		time.Sleep(500 * time.Millisecond)
+		(&testSetCookieHandler{}).ServeHTTP(w, rq)
+	}))
+	t.Cleanup(upstream.Close)
+
 	tester := caddytest.NewTester(t)
-	tester.InitServer(`
+	tester.InitServer(fmt.Sprintf(`
 	{
 		admin localhost:2999
 		http_port     9080
@@ -1718,17 +1728,12 @@ func TestCoalescing(t *testing.T) {
 	localhost:9080 {
 		route /cache-set-cookie-coalescing {
 			cache
-			reverse_proxy localhost:9087 {
+			reverse_proxy %s {
 				header_down +Cache-Control no-cache=Set-Cookie
 			}
 		}
-	}`, "caddyfile")
+	}`, upstream.Listener.Addr().String()), "caddyfile")
 
-	go func() {
-		setCookieHandler := testSetCookieHandler{}
-		_ = http.ListenAndServe(":9087", &setCookieHandler)
-	}()
-	time.Sleep(time.Second)
 	baseRq, _ := http.NewRequest("GET", "http://localhost:9080/cache-set-cookie-coalescing", nil)
 
 	rq1 := baseRq.Clone(context.Background())
