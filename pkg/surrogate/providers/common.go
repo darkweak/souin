@@ -268,13 +268,17 @@ func (s *baseStorage) getSurrogateKey(header http.Header) string {
 	return v
 }
 
-func (s *baseStorage) purgeTag(tag string) []string {
-	var toInvalidate []string
+// readTag returns the cache keys indexed under the tag.
+func (s *baseStorage) readTag(tag string) []string {
 	if setStorer, ok := s.Storage.(core.SetStorer); ok {
-		toInvalidate = setStorer.GetSet(surrogatePrefix + tag)
-	} else {
-		toInvalidate = strings.Split(string(s.Storage.Get(surrogatePrefix+tag)), souinStorageSeparator)
+		return setStorer.GetSet(surrogatePrefix + tag)
 	}
+
+	return strings.Split(string(s.Storage.Get(surrogatePrefix+tag)), souinStorageSeparator)
+}
+
+func (s *baseStorage) purgeTag(tag string) []string {
+	toInvalidate := s.readTag(tag)
 
 	s.logger.Debugf("Purge the tag %s", tag)
 
@@ -297,13 +301,7 @@ func (s *baseStorage) takeTag(tag string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var cacheKeys []string
-	if setStorer, ok := s.Storage.(core.SetStorer); ok {
-		cacheKeys = setStorer.GetSet(surrogatePrefix + tag)
-	} else {
-		cacheKeys = strings.Split(string(s.Storage.Get(surrogatePrefix+tag)), souinStorageSeparator)
-	}
-
+	cacheKeys := s.readTag(tag)
 	s.Storage.Delete(surrogatePrefix + tag)
 
 	return cacheKeys

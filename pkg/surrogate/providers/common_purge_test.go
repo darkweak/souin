@@ -10,14 +10,14 @@ import (
 	"github.com/darkweak/souin/pkg/storage/types"
 )
 
-// setStorer keeps the tags in native sets, as the redis storages do.
-type setStorer struct {
+// nativeSetStorer keeps the tags in native sets, as the redis storages do.
+type nativeSetStorer struct {
 	types.Storer
 	sets  map[string][]string
 	onGet func()
 }
 
-func (s *setStorer) AddToSet(key string, members []string, _ time.Duration) error {
+func (s *nativeSetStorer) AddToSet(key string, members []string, _ time.Duration) error {
 	for _, member := range members {
 		if !slices.Contains(s.sets[key], member) {
 			s.sets[key] = append(s.sets[key], member)
@@ -27,7 +27,7 @@ func (s *setStorer) AddToSet(key string, members []string, _ time.Duration) erro
 	return nil
 }
 
-func (s *setStorer) GetSet(key string) []string {
+func (s *nativeSetStorer) GetSet(key string) []string {
 	members := slices.Clone(s.sets[key])
 	if s.onGet != nil {
 		s.onGet()
@@ -36,9 +36,9 @@ func (s *setStorer) GetSet(key string) []string {
 	return members
 }
 
-func (s *setStorer) WalkSets(string, func(string, []string) bool) error { return nil }
+func (s *nativeSetStorer) WalkSets(string, func(string, []string) bool) error { return nil }
 
-func (s *setStorer) Delete(key string) { delete(s.sets, key) }
+func (s *nativeSetStorer) Delete(key string) { delete(s.sets, key) }
 
 func purgeHeader(tag string) http.Header {
 	return http.Header{"Surrogate-Key": []string{tag}}
@@ -47,7 +47,7 @@ func purgeHeader(tag string) http.Header {
 func TestBaseStorage_Purge_TakesTheTag(t *testing.T) {
 	for _, keepStale := range []bool{true, false} {
 		bases := map[string]*baseStorage{"string": mockCommonProvider(), "set": mockCommonProvider()}
-		bases["set"].Storage = &setStorer{sets: map[string][]string{}}
+		bases["set"].Storage = &nativeSetStorer{sets: map[string][]string{}}
 
 		for name, bs := range bases {
 			bs.keepStale = keepStale
@@ -72,7 +72,7 @@ func TestBaseStorage_Purge_TakesTheTag(t *testing.T) {
 // A tag stored between the read and the deletion must wait for the deletion.
 func TestBaseStorage_Purge_BlocksStoreTag(t *testing.T) {
 	bs := mockCommonProvider()
-	storer := &setStorer{sets: map[string][]string{}}
+	storer := &nativeSetStorer{sets: map[string][]string{}}
 	bs.Storage = storer
 	bs.storeTag("locked", "first")
 
