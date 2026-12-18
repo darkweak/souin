@@ -88,8 +88,8 @@ func TestBaseStorage_Clear_SetBackedTags(t *testing.T) {
 	bs.storeTag("tagA", "k1")
 	bs.storeTag("tagB", "k2")
 
-	if len(fake.sets) != 2 || len(bs.List()) != 2 {
-		t.Fatalf("Both tags should be stored as sets before Clear, %v given", bs.List())
+	if tags := bs.List(); len(tags) != 2 || len(fake.sets) != 2 {
+		t.Fatalf("Both tags should be stored as sets before Clear, %v given", tags)
 	}
 
 	bs.Clear()
@@ -100,7 +100,7 @@ func TestBaseStorage_Clear_SetBackedTags(t *testing.T) {
 
 	bs.storeTag("tagA", "k3")
 
-	if got := fake.GetSet(surrogatePrefix + "tagA"); len(got) != 1 || got[0] != "k3" {
+	if got := bs.List(); len(got) != 1 || got["tagA"] != "k3" || len(fake.sets) != 1 {
 		t.Errorf("The storer should keep storing set-backed tags after Clear, %v given", got)
 	}
 }
