@@ -29,6 +29,10 @@ func (s *storage_providers) Add(key interface{}) {
 
 func (s *SouinCaddyMiddleware) Cleanup() error {
 	s.logger.Debug("Cleanup...")
+	if s.SouinBaseHandler != nil {
+		s.StopMappingEviction()
+	}
+
 	td := []interface{}{}
 	sp, _ := up.LoadOrStore(stored_providers_key, newStorageProvider())
 	stored_providers := sp.(*storage_providers)

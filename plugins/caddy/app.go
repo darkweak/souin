@@ -5,7 +5,6 @@ import (
 	"github.com/darkweak/souin/configurationtypes"
 	"github.com/darkweak/souin/pkg/storage/types"
 	"github.com/darkweak/souin/pkg/surrogate/providers"
-	"github.com/darkweak/storages/core"
 )
 
 type notifierItem struct {
@@ -55,8 +54,8 @@ func (s SouinApp) Start() error {
 
 // Stop will stop the App
 func (s SouinApp) Stop() error {
-	core.ResetRegisteredStorages()
-
+	// Caddy starts the next configuration before it stops this one: the
+	// registered storages already belong to the next one, keep them.
 	return nil
 }
 
