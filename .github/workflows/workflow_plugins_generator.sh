@@ -121,7 +121,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: 26
 
       - uses: pnpm/action-setup@v3
         name: Install pnpm
