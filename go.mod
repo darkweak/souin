@@ -6,7 +6,6 @@ require (
 	github.com/caddyserver/caddy/v2 v2.11.7
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/darkweak/storages/core v0.0.22
-	github.com/darkweak/storages/simplefs v0.0.22
 	github.com/google/uuid v1.6.0
 	github.com/pierrec/lz4/v4 v4.1.29
 	github.com/pquerna/cachecontrol v0.2.0
@@ -70,7 +69,6 @@ require (
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jackc/pgx/v5 v5.11.0 // indirect
 	github.com/jackc/puddle/v2 v2.2.2 // indirect
-	github.com/jellydator/ttlcache/v3 v3.3.0 // indirect
 	github.com/klauspost/compress v1.20.1 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
 	github.com/libdns/libdns v1.1.1 // indirect

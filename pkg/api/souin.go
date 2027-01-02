@@ -132,8 +132,9 @@ func (s *SouinAPI) BulkDelete(key string, purge bool) {
 //
 // The stored expiry of each response moves to now, which is all the
 // middleware needs: the next request goes down the stale path, is answered
-// with the stored response and refreshes it in the background. The mapping
-// and surrogate index still point to the same responses.
+// with the stored response and refreshes it in the background. Nothing else
+// is touched, neither the mapping nor the surrogate index, since the
+// responses they point to are still stored.
 func (s *SouinAPI) SoftPurge(key string) {
 	key, _ = strings.CutPrefix(key, core.MappingKeyPrefix)
 	for _, current := range s.storers {
@@ -147,8 +148,8 @@ func (s *SouinAPI) SoftPurge(key string) {
 			continue
 		}
 
-		for k, entry := range mapping.GetMapping() {
-			s.softPurgeStored(current, key, k, entry)
+		for k := range mapping.GetMapping() {
+			s.softPurgeStored(current, k)
 		}
 	}
 }
@@ -157,11 +158,8 @@ func (s *SouinAPI) SoftPurge(key string) {
 // through MapKeys only, since SetMultiLevel keeps them apart from the values
 // Get returns.
 func storedMapping(current types.Storer, key string) []byte {
-	// SimpleFS.Get interprets the mapping bytes as a file name.
-	if current.Name() != "SIMPLEFS" {
-		if b := current.Get(core.MappingKeyPrefix + key); len(b) > 0 {
-			return b
-		}
+	if b := current.Get(core.MappingKeyPrefix + key); len(b) > 0 {
+		return b
 	}
 
 	// The prefix scan returns every key sharing the prefix, the entry named
@@ -178,40 +176,21 @@ func (s *SouinAPI) SoftPurgeMatching(pattern string) {
 	}
 
 	for _, current := range s.storers {
-		if current.Name() == "SIMPLEFS" {
-			// Recover the base key and Vary metadata for each matching file.
-			for base, raw := range current.MapKeys(core.MappingKeyPrefix) {
-				var mapping core.StorageMapper
-				if proto.Unmarshal([]byte(raw), &mapping) != nil {
-					continue
-				}
-				for k, entry := range mapping.GetMapping() {
-					if re.MatchString(k) {
-						s.softPurgeStored(current, base, k, entry)
-					}
-				}
-			}
-			continue
-		}
 		for _, k := range current.ListKeys() {
 			if re.MatchString(k) {
-				s.softPurgeStored(current, "", k, nil)
+				s.softPurgeStored(current, k)
 			}
 		}
 	}
 }
 
-func (s *SouinAPI) softPurgeStored(current types.Storer, baseKey, storedKey string, entry *core.KeyIndex) {
+func (s *SouinAPI) softPurgeStored(current types.Storer, storedKey string) {
 	stored := current.Get(storedKey)
 	if len(stored) == 0 {
 		return
 	}
 
-	rewrite := rfc.SoftPurgeStored
-	if current.Name() == "SIMPLEFS" {
-		rewrite = rfc.SoftPurgePlain
-	}
-	rewritten, ttl, err := rewrite(stored, time.Now(), s.stale, s.retention)
+	rewritten, ttl, err := rfc.SoftPurgeStored(stored, time.Now(), s.stale, s.retention)
 	if err != nil {
 		// Nothing left to refresh, or not a response to begin with. Only the
 		// first one is a purge that has to take effect.
@@ -222,16 +201,6 @@ func (s *SouinAPI) softPurgeStored(current types.Storer, baseKey, storedKey stri
 		return
 	}
 
-	// SimpleFS.Set stores raw index values. Only SetMultiLevel writes a
-	// compressed response file and indexes its path.
-	if current.Name() == "SIMPLEFS" {
-		varied := make(http.Header, len(entry.GetVariedHeaders()))
-		for name, values := range entry.GetVariedHeaders() {
-			varied[name] = values.GetHeaderValue()
-		}
-		_ = current.SetMultiLevel(baseKey, storedKey, rewritten, varied, entry.GetEtag(), ttl, entry.GetRealKey())
-		return
-	}
 	_ = current.Set(storedKey, rewritten, ttl)
 }
 
