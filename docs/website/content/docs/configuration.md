@@ -109,6 +109,7 @@ default: `false`
 [required by Akamai]
 
 * **strategy**: The strategy to use to purge the cdn cache, soft will keep the content as a stale resource.  
+The same strategy applies to the Souin cache: with `soft`, a purge by surrogate key or by regexp keeps the responses and makes them stale instead of removing them, and the next request serves them and refreshes them in the background. The `Souin-Purge-Mode: soft|hard` request header always wins over it, and the flush is never soft. Without a strategy, or with `hard`, purges remove the responses.  
 [required by Akamai, Fastly]
 
 * **service_id**: The service id if required, depending the provider.  

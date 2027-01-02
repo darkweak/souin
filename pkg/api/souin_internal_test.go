@@ -412,9 +412,9 @@ func TestHandleRequest_PurgeModeHardOverridesCDNStrategy(t *testing.T) {
 	}
 }
 
-// The strategy is about purging by tag: the regexp purge and the flush keep
-// their meaning, so nobody loses a flush because of a CDN setting.
-func TestHandleRequest_CDNStrategySoftLeavesRegexpAndFlushHard(t *testing.T) {
+// The strategy decides the purge by regexp like the one by tag, and leaves the
+// flush alone: nobody loses the ability to flush because of a CDN setting.
+func TestHandleRequest_CDNStrategySoftSoftPurgesRegexpButNotFlush(t *testing.T) {
 	s, storer := mockPurgeAPIWithStrategy(t, "soft")
 
 	a := "GET-http-domain.com-/regexp"
@@ -423,14 +423,29 @@ func TestHandleRequest_CDNStrategySoftLeavesRegexpAndFlushHard(t *testing.T) {
 	storeFreshResponse(t, s, storer, b, "b")
 
 	s.HandleRequest(httptest.NewRecorder(), httptest.NewRequest("PURGE", s.GetBasePath()+"/.*/regexp$", nil))
-	if len(storer.Get(a)) != 0 {
-		t.Error("the regexp purge without a mode must stay a hard purge")
+	if len(storer.Get(a)) == 0 || !isStale(t, storer, a) {
+		t.Error("the regexp purge must be a soft one under cdn.strategy soft")
 	}
 
 	rec := httptest.NewRecorder()
 	s.HandleRequest(rec, httptest.NewRequest("PURGE", s.GetBasePath()+"/flush", nil))
 	if rec.Code != http.StatusNoContent || len(storer.Get(b)) != 0 {
 		t.Errorf("the flush must still flush, got %d", rec.Code)
+	}
+}
+
+func TestHandleRequest_HardModeOverridesCDNStrategyOnRegexp(t *testing.T) {
+	s, storer := mockPurgeAPIWithStrategy(t, "soft")
+
+	key := "GET-http-domain.com-/regexp"
+	storeFreshResponse(t, s, storer, key, "a")
+
+	rq := httptest.NewRequest("PURGE", s.GetBasePath()+"/.*/regexp$", nil)
+	rq.Header.Set(SoftPurgeModeHeader, "hard")
+	s.HandleRequest(httptest.NewRecorder(), rq)
+
+	if len(storer.Get(key)) != 0 {
+		t.Error("an explicit hard purge must delete the response whatever the strategy")
 	}
 }
 

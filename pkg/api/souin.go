@@ -62,11 +62,12 @@ func validPurgeMode(r *http.Request) bool {
 	return mode == "" || strings.EqualFold(mode, softPurgeModeValue) || strings.EqualFold(mode, hardPurgeModeValue)
 }
 
-// softPurgesSurrogateKeys tells whether a purge by surrogate key is a soft one:
-// what the request says wins, and without it `cdn.strategy: soft` decides.
-// That strategy is about purging by tag, so it does not reach the regexp purge
-// nor the flush, which stay hard unless the request asks otherwise.
-func (s *SouinAPI) softPurgesSurrogateKeys(r *http.Request) bool {
+// softPurges tells whether a purge by surrogate key or by regexp is a soft one:
+// what the request says wins, and without it `cdn.strategy: soft` decides, the
+// way it does for the CDN the keys are purged from. It does not reach the
+// flush, which has nothing to keep stale: that one is soft only if the request
+// asks for it, and is then refused.
+func (s *SouinAPI) softPurges(r *http.Request) bool {
 	if strings.EqualFold(r.Header.Get(SoftPurgeModeHeader), hardPurgeModeValue) {
 		return false
 	}
@@ -585,7 +586,7 @@ func (s *SouinAPI) HandleRequest(w http.ResponseWriter, r *http.Request) {
 				s.purgeMapping()
 			} else {
 				submatch := s.extractArgsBP.FindAllStringSubmatch(r.RequestURI, -1)[0][1]
-				if softPurge {
+				if s.softPurges(r) {
 					if s.SoftPurgeMatching(submatch) != nil {
 						w.WriteHeader(http.StatusBadRequest)
 						_, _ = w.Write([]byte("the purge pattern is not a valid regexp"))
@@ -599,7 +600,7 @@ func (s *SouinAPI) HandleRequest(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		} else {
-			if s.softPurgesSurrogateKeys(r) {
+			if s.softPurges(r) {
 				// The tags keep pointing at the responses: they are still stored.
 				ck, _ := s.surrogateStorage.Lookup(r.Header)
 				s.SoftPurge(ck...)
