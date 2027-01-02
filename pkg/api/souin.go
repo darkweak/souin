@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -296,6 +297,15 @@ func (s *SouinAPI) softPurgeStored(current types.Storer, baseKey, storedKey stri
 	varied := make(http.Header, len(entry.GetVariedHeaders()))
 	for name, values := range entry.GetVariedHeaders() {
 		varied[name] = values.GetHeaderValue()
+	}
+
+	// The response may have been refreshed or stored again since it was read:
+	// writing the purged copy back would bring the old content back. There is
+	// no compare-and-set on a storer, so this narrows the window, it does not
+	// close it. A purge losing that race costs one more stale hit, since the
+	// refresh that won is the fresher of the two.
+	if !bytes.Equal(current.Get(storedKey), stored) {
+		return
 	}
 
 	_ = current.SetMultiLevel(baseKey, storedKey, rewritten, varied, entry.GetEtag(), lifetime, entry.GetRealKey())
