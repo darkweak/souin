@@ -61,11 +61,27 @@ func SoftPurgeStored(
 	stale time.Duration,
 	retention func(http.Header) time.Duration,
 ) ([]byte, time.Duration, error) {
-	// The storers keep the response compressed, and the raw write the caller
-	// does afterwards is not going to compress it for them.
-	compressed := bytes.HasPrefix(stored, lz4Magic)
+	plain, remaining, err := SoftPurgePlain(stored, now, stale, retention)
+	if err != nil || !bytes.HasPrefix(stored, lz4Magic) {
+		return plain, remaining, err
+	}
+	var out bytes.Buffer
+	writer := lz4.NewWriter(&out)
+	if _, err := writer.Write(plain); err != nil {
+		return nil, 0, err
+	}
+	if err := writer.Close(); err != nil {
+		return nil, 0, err
+	}
+
+	return out.Bytes(), remaining, nil
+}
+
+// SoftPurgePlain returns the rewritten HTTP response without compression for
+// storers that compress the response themselves in SetMultiLevel.
+func SoftPurgePlain(stored []byte, now time.Time, stale time.Duration, retention func(http.Header) time.Duration) ([]byte, time.Duration, error) {
 	plain := stored
-	if compressed {
+	if bytes.HasPrefix(stored, lz4Magic) {
 		var err error
 		if plain, err = io.ReadAll(lz4.NewReader(bytes.NewReader(stored))); err != nil {
 			return nil, 0, err
@@ -116,18 +132,5 @@ func SoftPurgeStored(
 	buf.WriteString("\r\n")
 	buf.Write(body)
 
-	if !compressed {
-		return buf.Bytes(), remaining, nil
-	}
-
-	var out bytes.Buffer
-	writer := lz4.NewWriter(&out)
-	if _, err := writer.Write(buf.Bytes()); err != nil {
-		return nil, 0, err
-	}
-	if err := writer.Close(); err != nil {
-		return nil, 0, err
-	}
-
-	return out.Bytes(), remaining, nil
+	return buf.Bytes(), remaining, nil
 }
