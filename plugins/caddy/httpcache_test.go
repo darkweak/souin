@@ -549,6 +549,7 @@ func (t *testErrorHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func TestMustRevalidate(t *testing.T) {
 	tester := caddytest.NewTester(t)
+	resetDefaultStorage(t)
 	tester.InitServer(`
 	{
 		admin localhost:2999
@@ -1053,6 +1054,7 @@ func TestVaryHandler(t *testing.T) {
 
 func TestDisabledVaryHandler(t *testing.T) {
 	tester := caddytest.NewTester(t)
+	resetDefaultStorage(t)
 	tester.InitServer(`
 	{
 		admin localhost:2999
@@ -1395,6 +1397,7 @@ func TestBypassWithExpiresAndRevalidate(t *testing.T) {
 
 func TestAllowedAdditionalStatusCode(t *testing.T) {
 	tester := caddytest.NewTester(t)
+	resetDefaultStorage(t)
 	tester.InitServer(`
 	{
 		debug

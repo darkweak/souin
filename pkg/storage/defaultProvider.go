@@ -19,8 +19,6 @@ type Default struct {
 	m      *sync.Map
 	stale  time.Duration
 	logger core.Logger
-
-	mu sync.Mutex
 }
 
 type item struct {
@@ -31,6 +29,11 @@ type item struct {
 // Factory function create new Default instance
 func Factory(c configurationtypes.AbstractConfigurationInterface) (types.Storer, error) {
 	return &Default{m: &sync.Map{}, logger: c.GetLogger(), stale: c.GetDefaultCache().GetStale()}, nil
+}
+
+// WithStale returns a storer sharing the same content with another stale duration
+func (provider *Default) WithStale(stale time.Duration) *Default {
+	return &Default{m: provider.m, logger: provider.logger, stale: stale}
 }
 
 // Name returns the storer name
@@ -45,9 +48,6 @@ func (provider *Default) Uuid() string {
 
 // MapKeys method returns a map with the key and value
 func (provider *Default) MapKeys(prefix string) map[string]string {
-	provider.mu.Lock()
-	defer provider.mu.Unlock()
-
 	now := time.Now()
 	keys := map[string]string{}
 
@@ -245,9 +245,8 @@ func (provider *Default) Init() error {
 
 // Reset method will reset or close provider
 func (provider *Default) Reset() error {
-	provider.mu.Lock()
-	provider.m = new(sync.Map)
-	provider.mu.Unlock()
+	// The content can be shared with other instances, see WithStale.
+	provider.m.Clear()
 
 	return nil
 }

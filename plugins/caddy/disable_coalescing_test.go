@@ -58,6 +58,7 @@ func concurrentOriginCalls(t *testing.T, caddyfile string) int64 {
 	t.Cleanup(srv.Close)
 
 	tester := caddytest.NewTester(t)
+	resetDefaultStorage(t)
 	tester.InitServer(fmt.Sprintf(caddyfile, srv.Listener.Addr()), "caddyfile")
 
 	const n = 8
