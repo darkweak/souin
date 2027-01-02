@@ -30,7 +30,11 @@ func (s *storage_providers) Add(key interface{}) {
 func (s *SouinCaddyMiddleware) Cleanup() error {
 	s.logger.Debug("Cleanup...")
 	if s.SouinBaseHandler != nil {
-		s.StopMappingEviction()
+		// Checked at runtime: the plugin also has to build with the latest
+		// released core, which may not have this method yet.
+		if handler, ok := any(s.SouinBaseHandler).(interface{ StopMappingEviction() }); ok {
+			handler.StopMappingEviction()
+		}
 	}
 
 	td := []interface{}{}
