@@ -6,6 +6,7 @@ require (
 	github.com/caddyserver/caddy/v2 v2.11.7
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/darkweak/storages/core v0.0.22
+	github.com/darkweak/storages/simplefs v0.0.22
 	github.com/google/uuid v1.6.0
 	github.com/pierrec/lz4/v4 v4.1.29
 	github.com/pquerna/cachecontrol v0.2.0
@@ -44,7 +45,6 @@ require (
 	github.com/cloudflare/circl v1.6.5 // indirect
 	github.com/coreos/go-oidc/v3 v3.21.0 // indirect
 	github.com/cpuguy83/go-md2man/v2 v2.0.7 // indirect
-	github.com/darkweak/storages/simplefs v0.0.22 // indirect
 	github.com/dgraph-io/badger v1.6.2 // indirect
 	github.com/dgraph-io/badger/v2 v2.2007.4 // indirect
 	github.com/dgraph-io/ristretto v0.2.0 // indirect

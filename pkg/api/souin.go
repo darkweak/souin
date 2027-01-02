@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,6 +50,15 @@ const (
 // IsSoftPurgeRequest tells whether a PURGE request asks for a soft purge.
 func IsSoftPurgeRequest(r *http.Request) bool {
 	return strings.EqualFold(r.Header.Get(SoftPurgeModeHeader), softPurgeModeValue)
+}
+
+// validPurgeMode tells whether the purge mode the request asks for is one
+// there is. A mode that is not is refused rather than guessed: guessing wrong
+// would remove what was meant to be kept.
+func validPurgeMode(r *http.Request) bool {
+	mode := r.Header.Get(SoftPurgeModeHeader)
+
+	return mode == "" || strings.EqualFold(mode, softPurgeModeValue) || strings.EqualFold(mode, hardPurgeModeValue)
 }
 
 // softPurgesSurrogateKeys tells whether a purge by surrogate key is a soft one:
@@ -127,39 +137,107 @@ func (s *SouinAPI) BulkDelete(key string, purge bool) {
 	}
 }
 
-// SoftPurge makes every response stored for the given key stale, without
-// removing it. The key is exact and so is every response it designates.
+// SoftPurge makes every response stored for the given keys stale, without
+// removing it. A key is either a base key, which designates every response
+// stored under it, or the key of one stored response, as the keys listed by
+// the API are. Keys are exact, never regexps.
 //
 // The stored expiry of each response moves to now, which is all the
 // middleware needs: the next request goes down the stale path, is answered
 // with the stored response and refreshes it in the background. The responses
 // are written back the way the middleware stores them, so the mapping and the
 // surrogate index keep pointing at them.
-func (s *SouinAPI) SoftPurge(key string) {
-	key, _ = strings.CutPrefix(key, core.MappingKeyPrefix)
+func (s *SouinAPI) SoftPurge(keys ...string) {
+	keys = slices.Clone(keys)
+	for i, key := range keys {
+		keys[i], _ = strings.CutPrefix(key, core.MappingKeyPrefix)
+	}
+
 	for _, current := range s.storers {
-		s.softPurgeMapping(current, key, storedMapping(current, key), nil)
+		s.softPurgeKeys(current, keys)
 	}
 }
 
-// storedMapping reads the mapping of a key. The prefix scan comes first since
-// Get cannot be trusted with it: SimpleFS reads the value of any key as the
-// path of a file. The scan returns every key sharing the prefix, the entry
-// named exactly like the key being the one with nothing left after it.
-func storedMapping(current types.Storer, key string) []byte {
-	if b := current.MapKeys(core.MappingKeyPrefix + key)[""]; b != "" {
-		return []byte(b)
+// softPurgeKeys reads the mappings of the storer once for all the keys: the
+// scan walks the whole storer under its lock, which is not something to do
+// once per key.
+func (s *SouinAPI) softPurgeKeys(current types.Storer, keys []string) {
+	mappings := current.MapKeys(core.MappingKeyPrefix)
+	unresolved := map[string]bool{}
+
+	for _, key := range keys {
+		if raw, ok := mappings[key]; ok {
+			s.softPurgeMapping(current, key, []byte(raw), nil)
+
+			continue
+		}
+
+		// The key of a stored response is its base key followed by what the
+		// Vary headers add, so the mapping holding it is one of its prefixes.
+		if !s.softPurgeUnderPrefix(current, mappings, key) {
+			unresolved[key] = true
+		}
 	}
 
-	return current.Get(core.MappingKeyPrefix + key)
+	// Some storers keep the mapping out of the prefix scan.
+	for key := range unresolved {
+		if raw := current.Get(core.MappingKeyPrefix + key); len(raw) > 0 {
+			s.softPurgeMapping(current, key, raw, nil)
+			delete(unresolved, key)
+		}
+	}
+
+	if len(unresolved) == 0 {
+		return
+	}
+
+	// Hashed keys have no prefix relation with their base key: read every
+	// mapping to find the one listing them.
+	for base, raw := range mappings {
+		var mapping core.StorageMapper
+		if proto.Unmarshal([]byte(raw), &mapping) != nil {
+			continue
+		}
+
+		for k, entry := range mapping.GetMapping() {
+			if unresolved[k] {
+				s.softPurgeStored(current, base, k, entry)
+			}
+		}
+	}
+}
+
+// softPurgeUnderPrefix soft purges the response stored under key, found in
+// the mapping of one of its prefixes. It reports whether there was one.
+func (s *SouinAPI) softPurgeUnderPrefix(current types.Storer, mappings map[string]string, key string) bool {
+	for i := len(key) - 1; i > 0; i-- {
+		raw, ok := mappings[key[:i]]
+		if !ok {
+			continue
+		}
+
+		var mapping core.StorageMapper
+		if proto.Unmarshal([]byte(raw), &mapping) != nil {
+			continue
+		}
+
+		if entry, ok := mapping.GetMapping()[key]; ok {
+			s.softPurgeStored(current, key[:i], key, entry)
+
+			return true
+		}
+	}
+
+	return false
 }
 
 // SoftPurgeMatching makes stale every stored response whose key matches the
-// regexp, the soft counterpart of the regexp purge.
-func (s *SouinAPI) SoftPurgeMatching(pattern string) {
+// regexp, the soft counterpart of the regexp purge. It fails on a pattern that
+// is not a regexp.
+func (s *SouinAPI) SoftPurgeMatching(pattern string) error {
 	re, err := regexp.Compile(pattern)
 	if err != nil {
-		return
+		return err
 	}
 
 	for _, current := range s.storers {
@@ -167,15 +245,13 @@ func (s *SouinAPI) SoftPurgeMatching(pattern string) {
 			s.softPurgeMapping(current, base, []byte(mapping), re)
 		}
 	}
+
+	return nil
 }
 
 // softPurgeMapping soft purges the responses a mapping lists, all of them or
 // only those whose key matches re.
 func (s *SouinAPI) softPurgeMapping(current types.Storer, baseKey string, raw []byte, re *regexp.Regexp) {
-	if len(raw) == 0 {
-		return
-	}
-
 	var mapping core.StorageMapper
 	if e := proto.Unmarshal(raw, &mapping); e != nil {
 		return
@@ -187,6 +263,10 @@ func (s *SouinAPI) softPurgeMapping(current types.Storer, baseKey string, raw []
 		}
 	}
 }
+
+// minimumLifetime is the lifetime given to a response that is stale already,
+// for storers do not take a lifetime that is not positive.
+const minimumLifetime = time.Millisecond
 
 func (s *SouinAPI) softPurgeStored(current types.Storer, baseKey, storedKey string, entry *core.KeyIndex) {
 	stored := current.Get(storedKey)
@@ -205,10 +285,10 @@ func (s *SouinAPI) softPurgeStored(current types.Storer, baseKey, storedKey stri
 		return
 	}
 
-	// Already in the stale window: the next request serves it as stale anyway.
-	if lifetime <= 0 {
-		return
-	}
+	// A response in its stale window has no lifetime left besides the stale
+	// window the storer adds. It still has to be marked, or the next request
+	// serves it without refreshing it.
+	lifetime = max(lifetime, minimumLifetime)
 
 	// Set stores the value as given, and what a storer keeps for a response is
 	// not always the response itself: SimpleFS keeps the path of a file there.
@@ -458,11 +538,22 @@ func (s *SouinAPI) HandleRequest(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		for _, k := range keysToInvalidate {
-			s.BulkDelete(k, invalidator.Purge)
+		if invalidator.Purge {
+			for _, k := range keysToInvalidate {
+				s.BulkDelete(k, true)
+			}
+		} else {
+			s.SoftPurge(keysToInvalidate...)
 		}
 		w.WriteHeader(http.StatusOK)
 	case "PURGE":
+		if !validPurgeMode(r) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("unknown " + SoftPurgeModeHeader + ", expected soft or hard"))
+
+			return
+		}
+
 		softPurge := IsSoftPurgeRequest(r)
 		if compile {
 			if strings.HasSuffix(r.RequestURI, s.GetBasePath()+"/flush") {
@@ -485,7 +576,12 @@ func (s *SouinAPI) HandleRequest(w http.ResponseWriter, r *http.Request) {
 			} else {
 				submatch := s.extractArgsBP.FindAllStringSubmatch(r.RequestURI, -1)[0][1]
 				if softPurge {
-					s.SoftPurgeMatching(submatch)
+					if s.SoftPurgeMatching(submatch) != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte("the purge pattern is not a valid regexp"))
+
+						return
+					}
 				} else {
 					for _, current := range s.storers {
 						current.DeleteMany(submatch)
@@ -496,9 +592,7 @@ func (s *SouinAPI) HandleRequest(w http.ResponseWriter, r *http.Request) {
 			if s.softPurgesSurrogateKeys(r) {
 				// The tags keep pointing at the responses: they are still stored.
 				ck, _ := s.surrogateStorage.Lookup(r.Header)
-				for _, k := range ck {
-					s.SoftPurge(k)
-				}
+				s.SoftPurge(ck...)
 				w.WriteHeader(http.StatusNoContent)
 
 				return

@@ -1,6 +1,8 @@
 package api
 
 import (
+	"bufio"
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +17,7 @@ import (
 	"github.com/darkweak/souin/pkg/surrogate/providers"
 	"github.com/darkweak/souin/tests"
 	"github.com/darkweak/storages/core"
+	"github.com/pierrec/lz4/v4"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -289,7 +292,7 @@ func TestHandleRequest_SoftPurgeSurrogateKeyKeepsResponseAndIndex(t *testing.T) 
 	if !isIndexedUnder(s, "soft-tag", soft) {
 		t.Errorf("The soft-purged response should stay indexed under its tag, %+v given", s.surrogateStorage.List())
 	}
-	if len(storedMapping(storer, soft)) == 0 {
+	if storer.MapKeys(core.MappingKeyPrefix + soft)[""] == "" {
 		t.Error("The mapping of a soft-purged response must be left alone")
 	}
 
@@ -442,5 +445,93 @@ func TestHandleRequest_DefaultStrategyStaysHard(t *testing.T) {
 		if len(storer.Get(key)) != 0 {
 			t.Errorf("strategy %q: the purge by surrogate key must delete the response", strategy)
 		}
+	}
+}
+
+// isSoftPurgedStored reads the stored response itself, whatever the request
+// and the freshness it would be elected with.
+func isSoftPurgedStored(t *testing.T, storer types.Storer, key string) bool {
+	t.Helper()
+
+	stored := storer.Get(key)
+	if len(stored) == 0 {
+		t.Fatalf("The response %s should still be stored", key)
+	}
+
+	res, err := http.ReadResponse(bufio.NewReader(lz4.NewReader(bytes.NewReader(stored))), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+
+	return rfc.IsSoftPurged(res.Header)
+}
+
+// A response past its freshness but inside the stale window is served as is
+// unless the purge marks it: only the mark makes the next request refresh it.
+func TestHandleRequest_SoftPurgeMarksAResponseInItsStaleWindow(t *testing.T) {
+	config := tests.MockConfiguration(tests.BaseConfiguration)
+	config.DefaultCache.Stale.Duration = time.Minute
+	storer, err := storage.Factory(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core.RegisterStorage(storer)
+	s := initializeSouin(config, []types.Storer{storer}, providers.SurrogateFactory(config, storer.Name()+"-"+storer.Uuid()))
+
+	key := "GET-http-domain.com-/stale-window"
+	expiry := time.Now().Add(-10 * time.Second).UTC().Format(time.RFC3339Nano)
+	stored := []byte("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Souin-Stored-Expiry: " + expiry + "\r\n\r\nbody")
+	if err := storer.SetMultiLevel(key, key, stored, http.Header{}, "", time.Minute, key); err != nil {
+		t.Fatal(err)
+	}
+
+	s.SoftPurge(key)
+
+	if !isSoftPurgedStored(t, storer, key) {
+		t.Error("A response in its stale window must be marked by the soft purge")
+	}
+}
+
+// The keys the API lists are the keys of stored responses, which Vary makes
+// different from the base key the mapping is stored under.
+func TestBulkDelete_WithoutPurgeResolvesAVariedKey(t *testing.T) {
+	s, storer := mockPurgeAPI(t)
+
+	base := "GET-http-domain.com-/vary"
+	varied := base + "{-Accept-Language:en}"
+	expiry := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	stored := []byte("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Souin-Stored-Expiry: " + expiry + "\r\n\r\nbody")
+	if err := storer.SetMultiLevel(base, varied, stored, http.Header{"Accept-Language": {"en"}}, "", time.Hour, varied); err != nil {
+		t.Fatal(err)
+	}
+
+	s.BulkDelete(varied, false)
+
+	if !isSoftPurgedStored(t, storer, varied) {
+		t.Error("Soft purging the key of a varied response must reach it")
+	}
+}
+
+func TestHandleRequest_PurgeRefusesWhatItCannotInterpret(t *testing.T) {
+	s, storer := mockPurgeAPI(t)
+
+	key := "GET-http-domain.com-/kept"
+	storeFreshResponse(t, s, storer, key, "kept-tag")
+
+	if code := softPurgeRequest(s, s.GetBasePath()+"/(unclosed", nil); code != http.StatusBadRequest {
+		t.Errorf("An invalid regexp must be refused, got %d", code)
+	}
+
+	rq := httptest.NewRequest("PURGE", s.GetBasePath(), nil)
+	rq.Header.Set(SoftPurgeModeHeader, "sfot")
+	rq.Header.Set("Surrogate-Key", "kept-tag")
+	rec := httptest.NewRecorder()
+	s.HandleRequest(rec, rq)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("An unknown purge mode must be refused, got %d", rec.Code)
+	}
+	if len(storer.Get(key)) == 0 {
+		t.Error("A refused purge must not drop anything")
 	}
 }
