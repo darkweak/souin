@@ -102,62 +102,150 @@ func tryAcquireEvictionLock(storer types.Storer) bool {
 	return string(verifyValue) == lockValue
 }
 
-// evictionRegistry tracks storers that already have an eviction goroutine so
-// re-instantiated handlers (e.g. on config reload or multiple cache blocks)
-// don't spawn concurrent walkers for the same storer.
-var evictionRegistry = sync.Map{}
+// evictionTarget is a storer used by a live handler, with the eviction
+// interval this handler asks for.
+type evictionTarget struct {
+	storer   types.Storer
+	interval time.Duration
+}
 
-func registerMappingKeysEviction(ctx baseCtx.Context, logger core.Logger, storers []types.Storer, interval time.Duration) {
+// mappingEviction is the eviction goroutine of one storage. Handlers sharing
+// the storage (multiple cache blocks, or the previous and next configurations
+// during a reload) each register a target but never spawn concurrent walkers.
+type mappingEviction struct {
+	targets []*evictionTarget
+	// changed wakes the goroutine up to apply the interval of a new target.
+	changed chan struct{}
+	stop    baseCtx.CancelFunc
+}
+
+func (m *mappingEviction) notify() {
+	select {
+	case m.changed <- struct{}{}:
+	default:
+	}
+}
+
+var (
+	evictionRegistryMu sync.Mutex
+	evictionRegistry   = map[string]*mappingEviction{}
+)
+
+// current returns the target of the latest live handler. A reload can replace
+// the storer instance under the same name, so it must be resolved on each walk.
+func (m *mappingEviction) current() *evictionTarget {
+	evictionRegistryMu.Lock()
+	defer evictionRegistryMu.Unlock()
+
+	if len(m.targets) == 0 {
+		return nil
+	}
+
+	return m.targets[len(m.targets)-1]
+}
+
+func (m *mappingEviction) run(ctx baseCtx.Context, logger core.Logger) {
+	// Counting from the end of the last walk guarantees a full interval of
+	// rest between walks, and keeps frequent reloads from postponing them.
+	last := time.Now()
+
+	for {
+		target := m.current()
+		if target == nil {
+			return
+		}
+
+		timer := time.NewTimer(time.Until(last.Add(target.interval)))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return
+		case <-m.changed:
+			timer.Stop()
+		case <-timer.C:
+			walkMappings(logger, target.storer)
+			last = time.Now()
+		}
+	}
+}
+
+func walkMappings(logger core.Logger, storer types.Storer) {
+	if !tryAcquireEvictionLock(storer) {
+		logger.Debugf("skipping mapping eviction for storer %s, another instance holds the lock", storer.Name())
+
+		return
+	}
+
+	// Keep extending the lock while the walk runs so other
+	// replicas don't join once the TTL elapses mid-walk.
+	walkDone := make(chan struct{})
+	defer close(walkDone)
+	go func() {
+		keepalive := time.NewTicker(evictionLockTTL / 2)
+		defer keepalive.Stop()
+
+		for {
+			select {
+			case <-walkDone:
+				return
+			case <-keepalive.C:
+				_ = tryAcquireEvictionLock(storer)
+			}
+		}
+	}()
+
+	logger.Debugf("run mapping eviction for storer %s", storer.Name())
+	api.EvictMapping(storer)
+}
+
+// registerMappingKeysEviction evicts the expired mappings of the storers until
+// the returned function is called.
+func registerMappingKeysEviction(logger core.Logger, storers []types.Storer, interval time.Duration) func() {
+	evictionRegistryMu.Lock()
+	defer evictionRegistryMu.Unlock()
+
+	registered := make(map[string]*evictionTarget, len(storers))
 	for _, storer := range storers {
-		if _, alreadyRegistered := evictionRegistry.LoadOrStore(storer.Name()+"-"+storer.Uuid(), true); alreadyRegistered {
+		key := storer.Name() + "-" + storer.Uuid()
+		if _, found := registered[key]; found {
+			continue
+		}
+
+		target := &evictionTarget{storer: storer, interval: interval}
+		registered[key] = target
+
+		if eviction, found := evictionRegistry[key]; found {
 			logger.Debugf("mapping eviction already registered for storer %s", storer.Name())
+			eviction.targets = append(eviction.targets, target)
+			eviction.notify()
 
 			continue
 		}
 
 		logger.Debugf("registering mapping eviction for storer %s (interval: %s)", storer.Name(), interval)
-		go func(current types.Storer, currentInterval time.Duration) {
-			// A timer reset after each walk guarantees a full interval of
-			// rest between walks; a ticker would fire immediately after a
-			// walk longer than the interval.
-			timer := time.NewTimer(currentInterval)
-			defer timer.Stop()
-
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-timer.C:
-					if tryAcquireEvictionLock(current) {
-						// Keep extending the lock while the walk runs so other
-						// replicas don't join once the TTL elapses mid-walk.
-						walkDone := make(chan struct{})
-						go func() {
-							keepalive := time.NewTicker(evictionLockTTL / 2)
-							defer keepalive.Stop()
-
-							for {
-								select {
-								case <-walkDone:
-									return
-								case <-keepalive.C:
-									_ = tryAcquireEvictionLock(current)
-								}
-							}
-						}()
-
-						logger.Debugf("run mapping eviction for storer %s", current.Name())
-						api.EvictMapping(current)
-						close(walkDone)
-					} else {
-						logger.Debugf("skipping mapping eviction for storer %s, another instance holds the lock", current.Name())
-					}
-
-					timer.Reset(currentInterval)
-				}
-			}
-		}(storer, interval)
+		ctx, stop := signal.NotifyContext(baseCtx.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGINT)
+		eviction := &mappingEviction{targets: []*evictionTarget{target}, changed: make(chan struct{}, 1), stop: stop}
+		evictionRegistry[key] = eviction
+		go eviction.run(ctx, logger)
 	}
+
+	return sync.OnceFunc(func() {
+		evictionRegistryMu.Lock()
+		defer evictionRegistryMu.Unlock()
+
+		for key, target := range registered {
+			eviction := evictionRegistry[key]
+			eviction.targets = slices.DeleteFunc(eviction.targets, func(t *evictionTarget) bool {
+				return t == target
+			})
+			eviction.notify()
+			if len(eviction.targets) == 0 {
+				eviction.stop()
+				delete(evictionRegistry, key)
+			}
+		}
+	})
 }
 
 func NewHTTPCacheHandler(c configurationtypes.AbstractConfigurationInterface) *SouinBaseHandler {
@@ -218,6 +306,10 @@ func NewHTTPCacheHandler(c configurationtypes.AbstractConfigurationInterface) *S
 		memoryStorer, _ := storage.Factory(c)
 		if st := core.GetRegisteredStorer(types.DefaultStorageName + "-"); st != nil {
 			memoryStorer = st.(types.Storer)
+			// Same content, but with the stale duration of this configuration.
+			if shared, ok := st.(*storage.Default); ok {
+				memoryStorer = shared.WithStale(c.GetDefaultCache().GetStale())
+			}
 		} else {
 			core.RegisterStorage(memoryStorer)
 		}
@@ -249,8 +341,7 @@ func NewHTTPCacheHandler(c configurationtypes.AbstractConfigurationInterface) *S
 	c.GetLogger().Info("Souin configuration is now loaded.")
 	c.GetLogger().Debugf("Configuration: %#v.", c.GetDefaultCache())
 
-	evictionCtx, _ := signal.NotifyContext(baseCtx.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGINT)
-	registerMappingKeysEviction(evictionCtx, c.GetLogger(), storers, c.GetDefaultCache().GetMappingEvictionInterval())
+	stopEviction := registerMappingKeysEviction(c.GetLogger(), storers, c.GetDefaultCache().GetMappingEvictionInterval())
 
 	return &SouinBaseHandler{
 		Configuration:            c,
@@ -264,6 +355,16 @@ func NewHTTPCacheHandler(c configurationtypes.AbstractConfigurationInterface) *S
 		bufPool:                  bufPool,
 		storersLen:               len(storers),
 		singleflightPool:         singleflight.Group{},
+		stopEviction:             stopEviction,
+	}
+}
+
+// StopMappingEviction releases the storers from the mapping eviction. It must
+// be called when the handler is discarded while the process keeps running, e.g.
+// on a configuration reload.
+func (s *SouinBaseHandler) StopMappingEviction() {
+	if s.stopEviction != nil {
+		s.stopEviction()
 	}
 }
 
@@ -280,6 +381,7 @@ type SouinBaseHandler struct {
 	singleflightPool         singleflight.Group
 	bufPool                  *sync.Pool
 	storersLen               int
+	stopEviction             func()
 }
 
 var Upstream50xError = upstream50xError{}
@@ -1636,9 +1738,13 @@ func (s *SouinBaseHandler) serveStale(
 	}
 
 	// RFC 5861 section 4: the stale response may stand in for an origin that
-	// cannot be reached, but only because `stale-if-error` asked for it.
-	canServeOnError := withinStaleWindow &&
-		(responseCc.StaleIfError > -1 || requestCc.StaleIfError > 0)
+	// cannot be reached, but only because `stale-if-error` asked for it, and
+	// only for as many seconds as it says.
+	withinStaleIfError := (responseCc.StaleIfError > -1 &&
+		staleness <= time.Duration(responseCc.StaleIfError)*time.Second) ||
+		(requestCc.StaleIfError > 0 &&
+			staleness <= time.Duration(requestCc.StaleIfError)*time.Second)
+	canServeOnError := withinStaleWindow && withinStaleIfError
 
 	hasValidator := storedHeaders.Get("Etag") != "" || storedHeaders.Get("Last-Modified") != ""
 	if !mustRevalidate && !hasValidator && !canServeOnError {
