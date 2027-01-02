@@ -66,8 +66,8 @@ func TestSoftPurgeStored(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if compressed != bytes.HasPrefix(out, lz4Magic) {
-				t.Errorf("the entry must keep the encoding the storer gave it")
+			if bytes.HasPrefix(out, lz4Magic) {
+				t.Errorf("the response must come back uncompressed, the storer compresses it")
 			}
 
 			res := decode(t, out)
@@ -81,9 +81,8 @@ func TestSoftPurgeStored(t *testing.T) {
 			if expiry, ok := StoredExpiry(res.Header); !ok || !expiry.Equal(now) || IsStoredFresh(res.Header, now.Add(time.Nanosecond)) {
 				t.Errorf("the response must stop being fresh at now, got %v", expiry)
 			}
-			// It was fresh for another hour: that hour and the stale window
-			// are the room it still has.
-			if want := time.Hour + 30*time.Second; ttl != want {
+			// It was fresh for another hour, the stale window is the storer's to add.
+			if want := time.Hour; ttl != want {
 				t.Errorf("expected a lifetime of %v, got %v", want, ttl)
 			}
 		})
@@ -94,10 +93,16 @@ func TestSoftPurgeStoredAlreadyStale(t *testing.T) {
 	now := time.Now()
 	retention := func(http.Header) time.Duration { return time.Minute }
 
-	// Stale for 10s out of the 90s it is kept: 80s are left.
+	// Stale for 10s out of the 60s retention: 50s are left, stale window aside.
 	_, ttl, err := SoftPurgeStored(storedResponse(now.Add(-10*time.Second)), now, 30*time.Second, retention)
-	if err != nil || ttl != 80*time.Second {
-		t.Errorf("expected 80s and no error, got %v and %v", ttl, err)
+	if err != nil || ttl != 50*time.Second {
+		t.Errorf("expected 50s and no error, got %v and %v", ttl, err)
+	}
+
+	// Stale for longer than the retention, but still in the stale window.
+	_, ttl, err = SoftPurgeStored(storedResponse(now.Add(-70*time.Second)), now, 30*time.Second, retention)
+	if err != nil || ttl > 0 {
+		t.Errorf("expected no lifetime left and no error, got %v and %v", ttl, err)
 	}
 
 	_, _, err = SoftPurgeStored(storedResponse(now.Add(-time.Hour)), now, 30*time.Second, retention)

@@ -51,21 +51,23 @@ func IsSoftPurged(h http.Header) bool {
 // The existing stale path then serves and refreshes it like any other stale
 // response, which is the whole soft purge.
 //
-// It returns the rewritten entry and how long the storer has to keep it. That
-// lifetime is the one the entry still had: freshness ends sooner, retention
-// does not move. retention is the extra room a response asks to stay
-// available once stale, and stale the configured stale window.
+// It returns the rewritten response, uncompressed, and the lifetime to store
+// it with. Storers compress the response and add the stale window themselves
+// when it is written with SetMultiLevel, so the lifetime leaves the stale
+// window out: it is what the entry still had, freshness ends sooner,
+// retention does not move. A lifetime that is not positive means the entry is
+// in its stale window already, which a soft purge has nothing to add to.
+// retention is the extra room a response asks to stay available once stale,
+// and stale the configured stale window.
 func SoftPurgeStored(
 	stored []byte,
 	now time.Time,
 	stale time.Duration,
 	retention func(http.Header) time.Duration,
 ) ([]byte, time.Duration, error) {
-	// The storers keep the response compressed, and the raw write the caller
-	// does afterwards is not going to compress it for them.
-	compressed := bytes.HasPrefix(stored, lz4Magic)
+	// The storers keep the response compressed.
 	plain := stored
-	if compressed {
+	if bytes.HasPrefix(stored, lz4Magic) {
 		var err error
 		if plain, err = io.ReadAll(lz4.NewReader(bytes.NewReader(stored))); err != nil {
 			return nil, 0, err
@@ -90,11 +92,11 @@ func SoftPurgeStored(
 	// The lifetime is measured from the instant the response stopped being
 	// fresh. An entry without a stored expiry cannot tell, so it gets the
 	// longest it could have been given from now.
-	remaining := retention(res.Header) + stale
+	lifetime := retention(res.Header)
 	if expiry, ok := StoredExpiry(res.Header); ok {
-		remaining += expiry.Sub(now)
+		lifetime += expiry.Sub(now)
 	}
-	if remaining <= 0 {
+	if lifetime+stale <= 0 {
 		return nil, 0, ErrSoftPurgeExpired
 	}
 
@@ -116,18 +118,5 @@ func SoftPurgeStored(
 	buf.WriteString("\r\n")
 	buf.Write(body)
 
-	if !compressed {
-		return buf.Bytes(), remaining, nil
-	}
-
-	var out bytes.Buffer
-	writer := lz4.NewWriter(&out)
-	if _, err := writer.Write(buf.Bytes()); err != nil {
-		return nil, 0, err
-	}
-	if err := writer.Close(); err != nil {
-		return nil, 0, err
-	}
-
-	return out.Bytes(), remaining, nil
+	return buf.Bytes(), lifetime, nil
 }

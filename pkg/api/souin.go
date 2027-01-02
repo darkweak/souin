@@ -132,39 +132,26 @@ func (s *SouinAPI) BulkDelete(key string, purge bool) {
 //
 // The stored expiry of each response moves to now, which is all the
 // middleware needs: the next request goes down the stale path, is answered
-// with the stored response and refreshes it in the background. Nothing else
-// is touched, neither the mapping nor the surrogate index, since the
-// responses they point to are still stored.
+// with the stored response and refreshes it in the background. The responses
+// are written back the way the middleware stores them, so the mapping and the
+// surrogate index keep pointing at them.
 func (s *SouinAPI) SoftPurge(key string) {
 	key, _ = strings.CutPrefix(key, core.MappingKeyPrefix)
 	for _, current := range s.storers {
-		b := storedMapping(current, key)
-		if len(b) == 0 {
-			continue
-		}
-
-		var mapping core.StorageMapper
-		if e := proto.Unmarshal(b, &mapping); e != nil {
-			continue
-		}
-
-		for k := range mapping.GetMapping() {
-			s.softPurgeStored(current, k)
-		}
+		s.softPurgeMapping(current, key, storedMapping(current, key), nil)
 	}
 }
 
-// storedMapping reads the mapping of a key. Some storers hand mappings back
-// through MapKeys only, since SetMultiLevel keeps them apart from the values
-// Get returns.
+// storedMapping reads the mapping of a key. The prefix scan comes first since
+// Get cannot be trusted with it: SimpleFS reads the value of any key as the
+// path of a file. The scan returns every key sharing the prefix, the entry
+// named exactly like the key being the one with nothing left after it.
 func storedMapping(current types.Storer, key string) []byte {
-	if b := current.Get(core.MappingKeyPrefix + key); len(b) > 0 {
-		return b
+	if b := current.MapKeys(core.MappingKeyPrefix + key)[""]; b != "" {
+		return []byte(b)
 	}
 
-	// The prefix scan returns every key sharing the prefix, the entry named
-	// exactly like the key being the one with nothing left after the prefix.
-	return []byte(current.MapKeys(core.MappingKeyPrefix + key)[""])
+	return current.Get(core.MappingKeyPrefix + key)
 }
 
 // SoftPurgeMatching makes stale every stored response whose key matches the
@@ -176,21 +163,38 @@ func (s *SouinAPI) SoftPurgeMatching(pattern string) {
 	}
 
 	for _, current := range s.storers {
-		for _, k := range current.ListKeys() {
-			if re.MatchString(k) {
-				s.softPurgeStored(current, k)
-			}
+		for base, mapping := range current.MapKeys(core.MappingKeyPrefix) {
+			s.softPurgeMapping(current, base, []byte(mapping), re)
 		}
 	}
 }
 
-func (s *SouinAPI) softPurgeStored(current types.Storer, storedKey string) {
+// softPurgeMapping soft purges the responses a mapping lists, all of them or
+// only those whose key matches re.
+func (s *SouinAPI) softPurgeMapping(current types.Storer, baseKey string, raw []byte, re *regexp.Regexp) {
+	if len(raw) == 0 {
+		return
+	}
+
+	var mapping core.StorageMapper
+	if e := proto.Unmarshal(raw, &mapping); e != nil {
+		return
+	}
+
+	for k, entry := range mapping.GetMapping() {
+		if re == nil || re.MatchString(k) {
+			s.softPurgeStored(current, baseKey, k, entry)
+		}
+	}
+}
+
+func (s *SouinAPI) softPurgeStored(current types.Storer, baseKey, storedKey string, entry *core.KeyIndex) {
 	stored := current.Get(storedKey)
 	if len(stored) == 0 {
 		return
 	}
 
-	rewritten, ttl, err := rfc.SoftPurgeStored(stored, time.Now(), s.stale, s.retention)
+	rewritten, lifetime, err := rfc.SoftPurgeStored(stored, time.Now(), s.stale, s.retention)
 	if err != nil {
 		// Nothing left to refresh, or not a response to begin with. Only the
 		// first one is a purge that has to take effect.
@@ -201,7 +205,20 @@ func (s *SouinAPI) softPurgeStored(current types.Storer, storedKey string) {
 		return
 	}
 
-	_ = current.Set(storedKey, rewritten, ttl)
+	// Already in the stale window: the next request serves it as stale anyway.
+	if lifetime <= 0 {
+		return
+	}
+
+	// Set stores the value as given, and what a storer keeps for a response is
+	// not always the response itself: SimpleFS keeps the path of a file there.
+	// SetMultiLevel is how a response gets stored, whatever the storer.
+	varied := make(http.Header, len(entry.GetVariedHeaders()))
+	for name, values := range entry.GetVariedHeaders() {
+		varied[name] = values.GetHeaderValue()
+	}
+
+	_ = current.SetMultiLevel(baseKey, storedKey, rewritten, varied, entry.GetEtag(), lifetime, entry.GetRealKey())
 }
 
 // retention is the extra time a response asks to stay available once stale.
