@@ -419,10 +419,10 @@ func (s *baseStorage) purgeTag(tag string) []string {
 func (s *baseStorage) takeTag(tag string) []string {
 	s.logger.Debugf("Purge the tag %s", tag)
 
-	// storeTag holds the same lock, so nothing is indexed between the read and
+	// The batch writer holds the same lock, so nothing is indexed between the read and
 	// the deletion by this instance.
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
 	cacheKeys := s.readTag(tag)
 	s.Storage.Delete(surrogatePrefix + tag)
@@ -504,8 +504,14 @@ func (s *baseStorage) List() map[string]string {
 // Clear deletes every surrogate key entry and leaves the storer open, so the
 // cache keeps storing afterwards.
 func (s *baseStorage) Clear() {
+	// Wait for the batch being written, then drop the queued keys: both would
+	// otherwise restore tags stored before the flush.
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.pending = nil
+	s.mu.Unlock()
 
 	s.Storage.DeleteMany("^" + surrogatePrefix)
 }
